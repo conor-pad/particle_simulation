@@ -1,0 +1,195 @@
+# physics.py
+import torch
+import numpy as np
+from scipy.ndimage import gaussian_filter
+
+def setup_physics(cfg):
+    """Initializes the grid, calculates dt, and pre-allocates all GPU tensors."""
+    if torch.backends.mps.is_available():
+        device = torch.device("mps")
+        print("✅ Apple Silicon GPU (MPS) detected! Running on Metal.")
+    else:
+        device = torch.device("cpu")
+        print("⚠️ MPS not found, falling back to CPU.")
+
+    x = np.linspace(0, cfg.Lx, cfg.Nx)
+    y = np.linspace(0, cfg.Ly, cfg.Ny)
+    X, Y = np.meshgrid(x, y, indexing='ij')
+
+    psi_bg_np = cfg.U_bg * Y
+
+    # Circular Particle (Drag Mask)
+    drag_mask_np = np.zeros_like(X)
+    resp_mask_np = np.zeros_like(X)
+    particle_idx = (X - cfg.cx)**2 + (Y - cfg.cy)**2 <= cfg.radius**2
+    drag_mask_np[particle_idx] = 240.0
+    resp_mask_np[particle_idx] = 1.0
+
+    max_alpha = np.max(drag_mask_np)
+    dt_adv  = cfg.target_CFL * min(cfg.dx, cfg.dy) / cfg.U_bg
+    dt_drag = 0.5 / max_alpha if max_alpha > 0 else float('inf')
+    dt_diff = 0.25 * min(cfg.dx, cfg.dy)**2 / max(cfg.nu, cfg.K)
+    dt = min(dt_adv, dt_drag, dt_diff)
+    print(f"Time step: {dt:.6f}  (was {0.05 * min(cfg.dx, cfg.dy) / cfg.U_bg:.6f} at CFL=0.05)")
+
+    drag_mask_np = gaussian_filter(drag_mask_np, sigma=1.0)
+    da_dx_np, da_dy_np = np.gradient(drag_mask_np, cfg.dx, cfg.dy)
+
+    # Dictionary to hold all dynamic tensor states so we don't need globals
+    state = {}
+    state['dt'] = dt
+    
+    # Push Arrays to GPU
+    state['psi_bg']    = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
+    state['drag_mask'] = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
+    state['resp_mask'] = torch.tensor(resp_mask_np, dtype=torch.float32, device=device)
+    state['da_dx']     = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
+    state['da_dy']     = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
+
+    state['w']          = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['tracer']     = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['tracer'][0, :] = 1.0
+    state['tracer_n2o'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+
+    # Pre-allocate full velocity tensors
+    state['u_full'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['v_full'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+
+    # Precompute reciprocal constants
+    state['inv_4dxdy'] = 1.0 / (4.0 * cfg.dx * cfg.dy)
+    state['inv_dx2']   = 1.0 / cfg.dx**2
+    state['inv_dy2']   = 1.0 / cfg.dy**2
+    state['inv_2dy']   = 1.0 / (2.0 * cfg.dy)
+    state['inv_2dx']   = 1.0 / (2.0 * cfg.dx)
+
+    # Precompute Poisson eigenvalues
+    Ni, Nj = cfg.Nx - 2, cfg.Ny - 2
+    state['Ni'] = Ni
+    state['Nj'] = Nj
+    
+    ii = torch.arange(1, Ni + 1, dtype=torch.float32, device=device)
+    jj = torch.arange(1, Nj + 1, dtype=torch.float32, device=device)
+    lam_x = (2 / cfg.dx**2) * (torch.cos(np.pi * ii / (Ni + 1)) - 1)
+    lam_y = (2 / cfg.dy**2) * (torch.cos(np.pi * jj / (Nj + 1)) - 1)
+    state['Lambda'] = lam_x[:, None] + lam_y[None, :]
+
+    # Pre-allocated DST-I buffers 
+    state['_dst_buf_axis0'] = torch.zeros((2 * (Ni + 1), Nj), dtype=torch.float32, device=device)
+    state['_dst_buf_axis1'] = torch.zeros((Ni, 2 * (Nj + 1)), dtype=torch.float32, device=device)
+
+    # Pre-allocated RHS output buffers
+    state['_rhs_buf_w']   = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['_rhs_buf_c']   = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['_rhs_buf_n2o'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+
+    # Particles
+    n_particles = 250
+    state['px_t'] = torch.empty(n_particles, dtype=torch.float32, device=device).uniform_(0.0, 0.2)
+    state['py_t'] = torch.empty(n_particles, dtype=torch.float32, device=device).uniform_(0.1, cfg.Ly - 0.1)
+
+    return device, state
+
+
+def dstn1(x_in, state):
+    n0, n1 = x_in.shape
+    buf0 = state['_dst_buf_axis0']
+    buf1 = state['_dst_buf_axis1']
+
+    buf0.zero_()
+    buf0[1:n0 + 1, :] = x_in
+    buf0[n0 + 2:,  :] = -torch.flip(x_in, dims=[0])
+
+    y0  = torch.fft.fft(buf0, dim=0)
+    mid = -y0[1:n0 + 1].imag / float(np.sqrt(2 * (n0 + 1)))
+
+    buf1.zero_()
+    buf1[:, 1:n1 + 1] = mid
+    buf1[:, n1 + 2:]  = -torch.flip(mid, dims=[1])
+
+    y1 = torch.fft.fft(buf1, dim=1)
+    return -y1[:, 1:n1 + 1].imag / float(np.sqrt(2 * (n1 + 1)))
+
+
+def get_psi_pert(w_field, state):
+    rhs       = -w_field[1:-1, 1:-1]
+    rhs_hat   = dstn1(rhs, state)
+    psi_inner = dstn1(rhs_hat / state['Lambda'], state)
+    psi       = torch.zeros_like(w_field)
+    psi[1:-1, 1:-1] = psi_inner
+    return psi
+
+
+def get_rhs_batched(w_f, c_o2, c_n2o, streamfunction, denit_ramp, state, cfg):
+    """Batched RHS for vorticity, O2, and N2O."""
+    p = streamfunction
+
+    p_e  = p[2:,   1:-1];  p_w  = p[:-2,  1:-1]
+    p_n  = p[1:-1, 2:];    p_s  = p[1:-1, :-2]
+    p_ne = p[2:,   2:];    p_sw = p[:-2,  :-2]
+    p_se = p[2:,   :-2];   p_nw = p[:-2,  2:]
+
+    dp_ew    = p_e  - p_w
+    dp_ns    = p_n  - p_s
+    dp_ne_se = p_ne - p_se
+    dp_nw_sw = p_nw - p_sw
+    dp_ne_nw = p_ne - p_nw
+    dp_se_sw = p_se - p_sw
+
+    f_c  = torch.stack([w_f[1:-1, 1:-1], c_o2[1:-1, 1:-1], c_n2o[1:-1, 1:-1]])
+    f_e  = torch.stack([w_f[2:,   1:-1], c_o2[2:,   1:-1], c_n2o[2:,   1:-1]])
+    f_w  = torch.stack([w_f[:-2,  1:-1], c_o2[:-2,  1:-1], c_n2o[:-2,  1:-1]])
+    f_n  = torch.stack([w_f[1:-1, 2:],   c_o2[1:-1, 2:],   c_n2o[1:-1, 2:]])
+    f_s  = torch.stack([w_f[1:-1, :-2],  c_o2[1:-1, :-2],  c_n2o[1:-1, :-2]])
+    f_ne = torch.stack([w_f[2:,   2:],   c_o2[2:,   2:],   c_n2o[2:,   2:]])
+    f_sw = torch.stack([w_f[:-2,  :-2],  c_o2[:-2,  :-2],  c_n2o[:-2,  :-2]])
+    f_se = torch.stack([w_f[2:,   :-2],  c_o2[2:,   :-2],  c_n2o[2:,   :-2]])
+    f_nw = torch.stack([w_f[:-2,  2:],   c_o2[:-2,  2:],   c_n2o[:-2,  2:]])
+
+    J_std   = (dp_ew * (f_n - f_s) - dp_ns * (f_e - f_w)) * state['inv_4dxdy']
+    J_hat   = (p_e  * (f_ne - f_se) - p_w  * (f_nw - f_sw)
+             - p_n  * (f_ne - f_nw) + p_s  * (f_se - f_sw)) * state['inv_4dxdy']
+    J_tilde = (f_n  * dp_ne_nw - f_s  * dp_se_sw
+             - f_e  * dp_ne_se + f_w  * dp_nw_sw) * state['inv_4dxdy']
+    J_avg   = (J_std + J_hat + J_tilde) / 3.0 
+
+    lap = (f_e + f_w - 2.0 * f_c) * state['inv_dx2'] + (f_n + f_s - 2.0 * f_c) * state['inv_dy2']
+
+    rm  = state['resp_mask'][1:-1, 1:-1]
+    dm  = state['drag_mask'][1:-1, 1:-1]
+    dax = state['da_dx'][1:-1, 1:-1]
+    day = state['da_dy'][1:-1, 1:-1]
+
+    u_c   = dp_ns * state['inv_2dy']
+    v_c   = -dp_ew * state['inv_2dx']
+    drag  = dm * f_c[0] - (day * u_c - dax * v_c)
+    rhs_w = J_avg[0] + cfg.nu * lap[0] - drag
+
+    rhs_o2 = J_avg[1] + cfg.K * lap[1] - cfg.R * rm * f_c[1]
+
+    denit_src = (cfg.R_denit * torch.clamp(cfg.O2_thresh - f_c[1], min=0.0) / cfg.O2_thresh * rm)
+    rhs_n2o   = J_avg[2] + cfg.K * lap[2] + denit_src * denit_ramp
+
+    state['_rhs_buf_w'][1:-1, 1:-1]   = rhs_w
+    state['_rhs_buf_c'][1:-1, 1:-1]   = rhs_o2
+    state['_rhs_buf_n2o'][1:-1, 1:-1] = rhs_n2o
+
+    return state['_rhs_buf_w'], state['_rhs_buf_c'], state['_rhs_buf_n2o']
+
+
+def bilinear_interp_gpu(field, px_t, py_t, cfg):
+    ix = torch.clamp((px_t / cfg.dx).long(), 0, cfg.Nx - 2)
+    iy = torch.clamp((py_t / cfg.dy).long(), 0, cfg.Ny - 2)
+    fx = px_t / cfg.dx - ix.float()
+    fy = py_t / cfg.dy - iy.float()
+    return (field[ix,     iy    ] * (1 - fx) * (1 - fy)
+          + field[ix + 1, iy    ] * fx        * (1 - fy)
+          + field[ix,     iy + 1] * (1 - fx)  * fy
+          + field[ix + 1, iy + 1] * fx         * fy)
+
+# Apply Torch compile if available
+if hasattr(torch, 'compile'):
+    try:
+        get_rhs_batched = torch.compile(get_rhs_batched) 
+        print("✅ torch.compile enabled for RHS physics (inductor backend)")
+    except Exception as e:
+        print(f"⚠️  torch.compile skipped: {e}")
