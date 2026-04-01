@@ -3,21 +3,24 @@ import torch
 import numpy as np
 import time as _time
 from tqdm import tqdm
+from alive_progress import alive_bar
+
 from bcs import apply_bcs
 from physics import get_psi_pert, get_rhs_batched, bilinear_interp_gpu
 
 def run_simulation(state, cfg, device):
     dt = state['dt']
     w = state['w']
-    tracer = state['tracer']
-    tracer_n2o = state['tracer_n2o']
+    tracers = state['tracers']  # This is now a dictionary of 8 PyTorch tensors
     psi_bg = state['psi_bg']
     u_full = state['u_full']
     v_full = state['v_full']
     px_t = state['px_t']
     py_t = state['py_t']
+    tracer_names = state['tracer_names']
 
-    w_snapshots, c_snapshots, p_snapshots, n2o_snapshots = [], [], [], []
+    # We only save O2 and N2O to keep memory usage low and because plotting.py expects them
+    w_snapshots, c_snapshots, p_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, nh4_snapshots, doc_snapshots = [], [], [], [], [], [], [], [], []
     u_snapshots, v_snapshots = [], []
     snapshot_times = []
 
@@ -25,46 +28,51 @@ def run_simulation(state, cfg, device):
     snapshot_interval = max(1, int(0.015 / dt))
 
     print(f"Total steps: {n_steps}  |  Snapshot every {snapshot_interval} steps")
-    print("Starting SSP-RK3 Loop on M2 GPU...")
+    print("Starting 8-Tracer SSP-RK3 Loop on M2 GPU...")
     _loop_start = _time.perf_counter()
 
+    # ── Main Loop ────────────────────────────────────────────────────────────
     for n in tqdm(range(n_steps),
                   desc="Simulating..",
                   ascii="⡀⡄⡆⡇▞▚░▒▓",
                   unit="steps",
                   bar_format='{desc}: {percentage:3.0f}%|{bar:50}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]'):
 
-        current_time = n * dt
-        denit_ramp = 0.0 if current_time < 5.0 else min(1.0, (current_time - 5.0) / 10.0)
+    # with alive_bar(n_steps, title="Simulating..", bar="smooth", spinner="waves", length=40) as bar:
+    
+        # for n in range(n_steps): # remove if using tqdm, indent everything back 1.
 
-        # STAGE 1
+        current_time = n * dt
+
+        # ── STAGE 1 ──────────────────────────────────────────────────────────
         psi_pert = get_psi_pert(w, state)
         psi_tot  = psi_pert + psi_bg
-        rhs_w, rhs_c, rhs_n2o = get_rhs_batched(w, tracer, tracer_n2o, psi_tot, denit_ramp, state, cfg)
-        w1, c1, n2o1 = apply_bcs(
-            w          + dt * rhs_w,
-            tracer     + dt * rhs_c,
-            tracer_n2o + dt * rhs_n2o)
+        rhs_w, rhs_tracers = get_rhs_batched(w, tracers, psi_tot, state, cfg)
+        
+        # Dictionary comprehension to apply Euler step to all 8 tracers instantly
+        w1_temp = w + dt * rhs_w
+        t1_temp = {name: tracers[name] + dt * rhs_tracers[name] for name in tracer_names}
+        w1, t1  = apply_bcs(w1_temp, t1_temp)
 
-        # STAGE 2
+        # ── STAGE 2 ──────────────────────────────────────────────────────────
         psi_pert = get_psi_pert(w1, state)
         psi_tot  = psi_pert + psi_bg
-        rhs_w, rhs_c, rhs_n2o = get_rhs_batched(w1, c1, n2o1, psi_tot, denit_ramp, state, cfg)
-        w2, c2, n2o2 = apply_bcs(
-            0.75 * w          + 0.25 * (w1    + dt * rhs_w),
-            0.75 * tracer     + 0.25 * (c1    + dt * rhs_c),
-            0.75 * tracer_n2o + 0.25 * (n2o1  + dt * rhs_n2o))
+        rhs_w, rhs_tracers = get_rhs_batched(w1, t1, psi_tot, state, cfg)
+        
+        w2_temp = 0.75 * w + 0.25 * (w1 + dt * rhs_w)
+        t2_temp = {name: 0.75 * tracers[name] + 0.25 * (t1[name] + dt * rhs_tracers[name]) for name in tracer_names}
+        w2, t2  = apply_bcs(w2_temp, t2_temp)
 
-        # STAGE 3
+        # ── STAGE 3 ──────────────────────────────────────────────────────────
         psi_pert = get_psi_pert(w2, state)
         psi_tot  = psi_pert + psi_bg
-        rhs_w, rhs_c, rhs_n2o = get_rhs_batched(w2, c2, n2o2, psi_tot, denit_ramp, state, cfg)
-        w, tracer, tracer_n2o = apply_bcs(
-            (1/3) * w          + (2/3) * (w2    + dt * rhs_w),
-            (1/3) * tracer     + (2/3) * (c2    + dt * rhs_c),
-            (1/3) * tracer_n2o + (2/3) * (n2o2  + dt * rhs_n2o))
+        rhs_w, rhs_tracers = get_rhs_batched(w2, t2, psi_tot, state, cfg)
+        
+        w_temp = (1/3) * w + (2/3) * (w2 + dt * rhs_w)
+        t_temp = {name: (1/3) * tracers[name] + (2/3) * (t2[name] + dt * rhs_tracers[name]) for name in tracer_names}
+        w, tracers = apply_bcs(w_temp, t_temp)
 
-        # Velocity field update
+        # ── Velocity Field Update ────────────────────────────────────────────
         u_full.zero_()
         v_full.zero_()
         u_full[:, 1:-1] = (psi_tot[:, 2:] - psi_tot[:, :-2]) * state['inv_2dy']
@@ -81,20 +89,29 @@ def run_simulation(state, cfg, device):
             px_t[mask] = 0.0
             py_t[mask] = torch.empty(n_out, dtype=torch.float32, device=device).uniform_(0.1, cfg.Ly - 0.1)
 
-        # Snapshots
+        # ── Snapshots ────────────────────────────────────────────────────────
         if n % snapshot_interval == 0:
-            c_snapshots.append(tracer.cpu().numpy().astype(np.float32))
-            n2o_snapshots.append(tracer_n2o.cpu().numpy().astype(np.float32))
+            # We extract just the 'o2' and 'n2o' tensors to pass to plotting.py
+            c_snapshots.append(tracers['o2'].cpu().numpy().astype(np.float32))
+            n2o_snapshots.append(tracers['n2o'].cpu().numpy().astype(np.float32))
+            no3_snapshots.append(tracers['no3'].cpu().numpy().astype(np.float32))
+            no2_snapshots.append(tracers['no2'].cpu().numpy().astype(np.float32))
+            n2_snapshots.append(tracers['n2'].cpu().numpy().astype(np.float32))
+            nh4_snapshots.append(tracers['nh4'].cpu().numpy().astype(np.float32))
+            doc_snapshots.append(tracers['doc'].cpu().numpy().astype(np.float32))
+
             w_snapshots.append(w.cpu().numpy().astype(np.float32))
             u_snapshots.append(u_full.cpu().numpy().astype(np.float32))
             v_snapshots.append(v_full.cpu().numpy().astype(np.float32))
             p_snapshots.append(np.vstack([px_t.cpu().numpy(), py_t.cpu().numpy()]).astype(np.float32))
             snapshot_times.append(current_time)
 
-            # Crucial for M2 stability
+            # Crucial for M2 memory stability
             torch.mps.empty_cache()
+
+            # bar()
 
     total_elapsed = _time.perf_counter() - _loop_start
     print(f"\nSimulation complete in {total_elapsed:.1f}s. Generating animations...")
 
-    return c_snapshots, n2o_snapshots, w_snapshots, u_snapshots, v_snapshots, p_snapshots, snapshot_times
+    return c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, doc_snapshots, nh4_snapshots, w_snapshots, u_snapshots, v_snapshots, p_snapshots, snapshot_times

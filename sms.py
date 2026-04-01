@@ -21,7 +21,7 @@ def nit_sms_omz(var_dict, bgc):
         var_dict: dictionary containing PyTorch tensors for 
                   {'o2', 'no3', 'doc', 'po4', 'n2o', 'nh4', 'no2', 'n2'}
         bgc: BioPar instance containing parameters.
-        
+        c
     Returns:
         ddt: dict of SMS tendency tensors for each tracer
         diags: dict of diagnostic process rate tensors

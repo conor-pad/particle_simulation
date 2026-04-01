@@ -1,13 +1,52 @@
-def apply_bcs(w_f, c_o2, c_n2o):
-    w_f[:, 0]  = 0;   w_f[:, -1]  = 0
-    w_f[0, :]  = 0;   w_f[-1, :]  = w_f[-2, :]
+# bcs.py
+import torch
+from dataclasses import dataclass
+
+@dataclass
+class InflowBCs:
+    """
+    Boundary and initial conditions for biological variables.
+    Converted from hab_initialize_omz.m
+    Values represent concentrations in mmol/m3
+    """
+    o2:  float = 1
+    no3: float = 30.0
+    doc: float = 17.2   # 10 * 1.72 (approx conversion to OM)
+    po4: float = 0.0
+    n2o: float = 0.0
+    nh4: float = 0.0
+    no2: float = 0.0
+    n2:  float = 0.0
+
+# Instantiate the inflow values so other files can import and use them
+inflow = InflowBCs()
+
+def apply_bcs(w_f, tracers_dict):
+    """
+    Applies boundary conditions to the vorticity field and all tracers.
     
-    c_o2[0, :]   = 1.0
-    c_o2[-1, :]  = c_o2[-2, :]
-    c_o2[:, 0]   = c_o2[:, 1];   c_o2[:, -1]  = c_o2[:, -2]
+    w_f: 2D PyTorch tensor for vorticity
+    tracers_dict: Dictionary of 2D PyTorch tensors {'o2': tensor, 'no3': tensor, ...}
+    """
+    # ── Vorticity Boundary Conditions ──
+    w_f[:, 0]  = 0.0
+    w_f[:, -1] = 0.0
+    w_f[0, :]  = 0.0
+    w_f[-1, :] = w_f[-2, :]
     
-    c_n2o[0, :]  = 0.0
-    c_n2o[-1, :] = c_n2o[-2, :]
-    c_n2o[:, 0]  = c_n2o[:, 1];  c_n2o[:, -1] = c_n2o[:, -2]
-    
-    return w_f, c_o2, c_n2o
+    # ── Tracer Boundary Conditions ──
+    for name, tensor in tracers_dict.items():
+        # Grab the specific inflow value for this tracer from the dataclass
+        inflow_value = getattr(inflow, name)
+        
+        # Left boundary: Constant inflow
+        tensor[0, :] = inflow_value
+        
+        # Right boundary: Zero gradient (outflow)
+        tensor[-1, :] = tensor[-2, :]
+        
+        # Top and Bottom boundaries: Free slip / zero gradient
+        tensor[:, 0]  = tensor[:, 1]
+        tensor[:, -1] = tensor[:, -2]
+        
+    return w_f, tracers_dict

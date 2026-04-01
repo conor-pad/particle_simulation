@@ -3,6 +3,11 @@ import torch
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
+# Import our new modular components
+from bcs import inflow
+from biopar import BioPar
+from sms import nit_sms_omz
+
 def setup_physics(cfg):
     """Initializes the grid, calculates dt, and pre-allocates all GPU tensors."""
     if torch.backends.mps.is_available():
@@ -28,28 +33,42 @@ def setup_physics(cfg):
     max_alpha = np.max(drag_mask_np)
     dt_adv  = cfg.target_CFL * min(cfg.dx, cfg.dy) / cfg.U_bg
     dt_drag = 0.5 / max_alpha if max_alpha > 0 else float('inf')
-    dt_diff = 0.25 * min(cfg.dx, cfg.dy)**2 / max(cfg.nu, cfg.K)
+    dt_diff = 0.25 * min(cfg.dx, cfg.dy)**2 / cfg.K
     dt = min(dt_adv, dt_drag, dt_diff)
     print(f"Time step: {dt:.6f}  (was {0.05 * min(cfg.dx, cfg.dy) / cfg.U_bg:.6f} at CFL=0.05)")
 
     drag_mask_np = gaussian_filter(drag_mask_np, sigma=1.0)
     da_dx_np, da_dy_np = np.gradient(drag_mask_np, cfg.dx, cfg.dy)
 
-    # Dictionary to hold all dynamic tensor states so we don't need globals
+    # Dictionary to hold all dynamic tensor states
     state = {}
     state['dt'] = dt
     
-    # Push Arrays to GPU
+    # Instantiate Biological Parameters
+    state['bgc'] = BioPar()
+    
+    # Tracer names for easy looping
+    tracer_names = ['o2', 'no3', 'doc', 'po4', 'n2o', 'nh4', 'no2', 'n2']
+    state['tracer_names'] = tracer_names
+    
+    # Push Static Arrays to GPU
     state['psi_bg']    = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
     state['drag_mask'] = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
     state['resp_mask'] = torch.tensor(resp_mask_np, dtype=torch.float32, device=device)
     state['da_dx']     = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
     state['da_dy']     = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
 
+    # Allocate Vorticity
     state['w']          = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
-    state['tracer']     = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
-    state['tracer'][0, :] = 1.0
-    state['tracer_n2o'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    state['_rhs_buf_w'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+
+    # Allocate Tracers (Initialize with boundary inflow values to speed up spin-up)
+    state['tracers'] = {}
+    state['_rhs_tracers'] = {}
+    for name in tracer_names:
+        init_val = getattr(inflow, name)
+        state['tracers'][name]      = torch.full((cfg.Nx, cfg.Ny), init_val, dtype=torch.float32, device=device)
+        state['_rhs_tracers'][name] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
 
     # Pre-allocate full velocity tensors
     state['u_full'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
@@ -64,8 +83,7 @@ def setup_physics(cfg):
 
     # Precompute Poisson eigenvalues
     Ni, Nj = cfg.Nx - 2, cfg.Ny - 2
-    state['Ni'] = Ni
-    state['Nj'] = Nj
+    state['Ni'], state['Nj'] = Ni, Nj
     
     ii = torch.arange(1, Ni + 1, dtype=torch.float32, device=device)
     jj = torch.arange(1, Nj + 1, dtype=torch.float32, device=device)
@@ -76,11 +94,6 @@ def setup_physics(cfg):
     # Pre-allocated DST-I buffers 
     state['_dst_buf_axis0'] = torch.zeros((2 * (Ni + 1), Nj), dtype=torch.float32, device=device)
     state['_dst_buf_axis1'] = torch.zeros((Ni, 2 * (Nj + 1)), dtype=torch.float32, device=device)
-
-    # Pre-allocated RHS output buffers
-    state['_rhs_buf_w']   = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
-    state['_rhs_buf_c']   = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
-    state['_rhs_buf_n2o'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
 
     # Particles
     n_particles = 250
@@ -119,8 +132,8 @@ def get_psi_pert(w_field, state):
     return psi
 
 
-def get_rhs_batched(w_f, c_o2, c_n2o, streamfunction, denit_ramp, state, cfg):
-    """Batched RHS for vorticity, O2, and N2O."""
+def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
+    """Batched RHS for vorticity and all 8 tracers simultaneously."""
     p = streamfunction
 
     p_e  = p[2:,   1:-1];  p_w  = p[:-2,  1:-1]
@@ -135,45 +148,68 @@ def get_rhs_batched(w_f, c_o2, c_n2o, streamfunction, denit_ramp, state, cfg):
     dp_ne_nw = p_ne - p_nw
     dp_se_sw = p_se - p_sw
 
-    f_c  = torch.stack([w_f[1:-1, 1:-1], c_o2[1:-1, 1:-1], c_n2o[1:-1, 1:-1]])
-    f_e  = torch.stack([w_f[2:,   1:-1], c_o2[2:,   1:-1], c_n2o[2:,   1:-1]])
-    f_w  = torch.stack([w_f[:-2,  1:-1], c_o2[:-2,  1:-1], c_n2o[:-2,  1:-1]])
-    f_n  = torch.stack([w_f[1:-1, 2:],   c_o2[1:-1, 2:],   c_n2o[1:-1, 2:]])
-    f_s  = torch.stack([w_f[1:-1, :-2],  c_o2[1:-1, :-2],  c_n2o[1:-1, :-2]])
-    f_ne = torch.stack([w_f[2:,   2:],   c_o2[2:,   2:],   c_n2o[2:,   2:]])
-    f_sw = torch.stack([w_f[:-2,  :-2],  c_o2[:-2,  :-2],  c_n2o[:-2,  :-2]])
-    f_se = torch.stack([w_f[2:,   :-2],  c_o2[2:,   :-2],  c_n2o[2:,   :-2]])
-    f_nw = torch.stack([w_f[:-2,  2:],   c_o2[:-2,  2:],   c_n2o[:-2,  2:]])
+    tracer_names = state['tracer_names']
 
+    # Stack 9 total fields (Index 0 = Vorticity, Index 1-8 = Tracers)
+    f_c_list  = [w_f[1:-1, 1:-1]] + [tracers_dict[name][1:-1, 1:-1] for name in tracer_names]
+    f_e_list  = [w_f[2:,   1:-1]] + [tracers_dict[name][2:,   1:-1] for name in tracer_names]
+    f_w_list  = [w_f[:-2,  1:-1]] + [tracers_dict[name][:-2,  1:-1] for name in tracer_names]
+    f_n_list  = [w_f[1:-1, 2:  ]] + [tracers_dict[name][1:-1, 2:  ] for name in tracer_names]
+    f_s_list  = [w_f[1:-1, :-2 ]] + [tracers_dict[name][1:-1, :-2 ] for name in tracer_names]
+    f_ne_list = [w_f[2:,   2:  ]] + [tracers_dict[name][2:,   2:  ] for name in tracer_names]
+    f_sw_list = [w_f[:-2,  :-2 ]] + [tracers_dict[name][:-2,  :-2 ] for name in tracer_names]
+    f_se_list = [w_f[2:,   :-2 ]] + [tracers_dict[name][2:,   :-2 ] for name in tracer_names]
+    f_nw_list = [w_f[:-2,  2:  ]] + [tracers_dict[name][:-2,  2:  ] for name in tracer_names]
+
+    f_c  = torch.stack(f_c_list)
+    f_e  = torch.stack(f_e_list)
+    f_w  = torch.stack(f_w_list)
+    f_n  = torch.stack(f_n_list)
+    f_s  = torch.stack(f_s_list)
+    f_ne = torch.stack(f_ne_list)
+    f_sw = torch.stack(f_sw_list)
+    f_se = torch.stack(f_se_list)
+    f_nw = torch.stack(f_nw_list)
+
+    # ── Arakawa Jacobian & Laplacian ──
     J_std   = (dp_ew * (f_n - f_s) - dp_ns * (f_e - f_w)) * state['inv_4dxdy']
     J_hat   = (p_e  * (f_ne - f_se) - p_w  * (f_nw - f_sw)
              - p_n  * (f_ne - f_nw) + p_s  * (f_se - f_sw)) * state['inv_4dxdy']
     J_tilde = (f_n  * dp_ne_nw - f_s  * dp_se_sw
              - f_e  * dp_ne_se + f_w  * dp_nw_sw) * state['inv_4dxdy']
-    J_avg   = (J_std + J_hat + J_tilde) / 3.0 
+    
+    J_avg = (J_std + J_hat + J_tilde) / 3.0 
+    lap   = (f_e + f_w - 2.0 * f_c) * state['inv_dx2'] + (f_n + f_s - 2.0 * f_c) * state['inv_dy2']
 
-    lap = (f_e + f_w - 2.0 * f_c) * state['inv_dx2'] + (f_n + f_s - 2.0 * f_c) * state['inv_dy2']
-
+    # ── Masks ──
     rm  = state['resp_mask'][1:-1, 1:-1]
     dm  = state['drag_mask'][1:-1, 1:-1]
     dax = state['da_dx'][1:-1, 1:-1]
     day = state['da_dy'][1:-1, 1:-1]
 
+    # ── Vorticity RHS ──
     u_c   = dp_ns * state['inv_2dy']
     v_c   = -dp_ew * state['inv_2dx']
     drag  = dm * f_c[0] - (day * u_c - dax * v_c)
+    
     rhs_w = J_avg[0] + cfg.nu * lap[0] - drag
+    state['_rhs_buf_w'][1:-1, 1:-1] = rhs_w
 
-    rhs_o2 = J_avg[1] + cfg.K * lap[1] - cfg.R * rm * f_c[1]
+    # ── Biogeochemistry SMS Terms ──
+    # Slice the interior domain of all tracers to pass into the biology module
+    interior_tracers = {name: tracers_dict[name][1:-1, 1:-1] for name in tracer_names}
+    
+    # Calculate biological source/sink rates (ddt)
+    ddt, _ = nit_sms_omz(interior_tracers, state['bgc'])
 
-    denit_src = (cfg.R_denit * torch.clamp(cfg.O2_thresh - f_c[1], min=0.0) / cfg.O2_thresh * rm)
-    rhs_n2o   = J_avg[2] + cfg.K * lap[2] + denit_src * denit_ramp
+    # ── Tracers RHS ──
+    for i, name in enumerate(tracer_names):
+        # i + 1 because index 0 in J_avg/lap is vorticity
+        # Multiply ddt by 'rm' to spatially confine biology exclusively to the particle
+        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name] * rm
+        state['_rhs_tracers'][name][1:-1, 1:-1] = rhs_t
 
-    state['_rhs_buf_w'][1:-1, 1:-1]   = rhs_w
-    state['_rhs_buf_c'][1:-1, 1:-1]   = rhs_o2
-    state['_rhs_buf_n2o'][1:-1, 1:-1] = rhs_n2o
-
-    return state['_rhs_buf_w'], state['_rhs_buf_c'], state['_rhs_buf_n2o']
+    return state['_rhs_buf_w'], state['_rhs_tracers']
 
 
 def bilinear_interp_gpu(field, px_t, py_t, cfg):
