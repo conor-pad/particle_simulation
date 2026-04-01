@@ -69,7 +69,7 @@ def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_
 
     # 7. DOC Plot (Using frame 0 for max, as DOC starts high and depletes)
     doc_vmax = max(0.1, np.max(doc_snapshots[0]))
-    im_doc = ax_doc.imshow(doc_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='YlGn', vmin=4, vmax=doc_vmax*0.75)
+    im_doc = ax_doc.imshow(doc_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='YlGn', vmin=5, vmax=doc_vmax*0.85)
     plt.colorbar(im_doc, ax=ax_doc, label='DOC Concentration')
     ax_doc.set_title("DOC", fontweight='bold')
 
@@ -110,7 +110,7 @@ def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_
         return [im_vel, Q, im_o2, im_no3, im_no2, im_n2o, im_n2, im_doc, im_nh4] # + p_plots
 
     anim = animation.FuncAnimation(fig, update, frames=len(c_snapshots), interval=0.3, blit=False)
-    anim.save('main_sim.mp4', writer='ffmpeg', fps=60)
+    anim.save('low_visc_high_diffusion.mp4', writer='ffmpeg', fps=60)
     print("Saved main_sim.mp4")
     plt.show()
 

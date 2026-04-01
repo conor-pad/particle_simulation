@@ -9,9 +9,12 @@ class InflowBCs:
     Converted from hab_initialize_omz.m
     Values represent concentrations in mmol/m3
     """
-    o2:  float = 1
-    no3: float = 30.0
-    doc: float = 17.2   # 10 * 1.72 (approx conversion to OM)
+    o2:  float = 6
+    no3: float = 10.0
+    doc: float = 0 # 17.2   # 10 * 1.72 (approx conversion to OM)
+
+    # DOC: treat as it's STATIC inside the particle, not flowing in.
+
     po4: float = 0.0
     n2o: float = 0.0
     nh4: float = 0.0

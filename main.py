@@ -20,13 +20,13 @@ from loop import run_simulation
 from plotting import generate_plots
 
 def main():
-    # 1. Initialize PyTorch tensors and parameters
+    # Initialize PyTorch tensors and parameters
     device, state = setup_physics(cfg)
 
-    # 2. Run the simulation
+    # Run the simulation
     results = run_simulation(state, cfg, device)
 
-    # 3. Generate the MP4s and PNGs
+    # Generate the MP4s and PNGs
     generate_plots(*results, cfg)
 
     print("All processes complete!")

@@ -25,10 +25,10 @@ def setup_physics(cfg):
 
     # Circular Particle (Drag Mask)
     drag_mask_np = np.zeros_like(X)
-    resp_mask_np = np.zeros_like(X)
+    particle_mask_np = np.zeros_like(X)
     particle_idx = (X - cfg.cx)**2 + (Y - cfg.cy)**2 <= cfg.radius**2
     drag_mask_np[particle_idx] = 240.0
-    resp_mask_np[particle_idx] = 1.0
+    particle_mask_np[particle_idx] = 1.0
 
     max_alpha = np.max(drag_mask_np)
     dt_adv  = cfg.target_CFL * min(cfg.dx, cfg.dy) / cfg.U_bg
@@ -54,7 +54,6 @@ def setup_physics(cfg):
     # Push Static Arrays to GPU
     state['psi_bg']    = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
     state['drag_mask'] = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
-    state['resp_mask'] = torch.tensor(resp_mask_np, dtype=torch.float32, device=device)
     state['da_dx']     = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
     state['da_dy']     = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
 
@@ -62,13 +61,24 @@ def setup_physics(cfg):
     state['w']          = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
     state['_rhs_buf_w'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
 
-    # Allocate Tracers (Initialize with boundary inflow values to speed up spin-up)
+    # ── Allocate Tracers ───────────────────────────────────────────────────────
     state['tracers'] = {}
     state['_rhs_tracers'] = {}
+    
     for name in tracer_names:
         init_val = getattr(inflow, name)
-        state['tracers'][name]      = torch.full((cfg.Nx, cfg.Ny), init_val, dtype=torch.float32, device=device)
+        
+        if name == 'doc':
+            # Ambient water has 0 DOC. 
+            doc_initial = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float32)
+            doc_initial[particle_mask_np > 0] = init_val
+            state['tracers'][name] = torch.tensor(doc_initial, device=device)
+        else:
+            # All other tracers (O2, NO3, etc.) fill the domain normally
+            state['tracers'][name] = torch.full((cfg.Nx, cfg.Ny), init_val, dtype=torch.float32, device=device)
+            
         state['_rhs_tracers'][name] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
+    # ───────────────────────────────────────────────────────────────────────────
 
     # Pre-allocate full velocity tensors
     state['u_full'] = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
@@ -182,7 +192,6 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
     lap   = (f_e + f_w - 2.0 * f_c) * state['inv_dx2'] + (f_n + f_s - 2.0 * f_c) * state['inv_dy2']
 
     # ── Masks ──
-    rm  = state['resp_mask'][1:-1, 1:-1]
     dm  = state['drag_mask'][1:-1, 1:-1]
     dax = state['da_dx'][1:-1, 1:-1]
     day = state['da_dy'][1:-1, 1:-1]
@@ -196,7 +205,6 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
     state['_rhs_buf_w'][1:-1, 1:-1] = rhs_w
 
     # ── Biogeochemistry SMS Terms ──
-    # Slice the interior domain of all tracers to pass into the biology module
     interior_tracers = {name: tracers_dict[name][1:-1, 1:-1] for name in tracer_names}
     
     # Calculate biological source/sink rates (ddt)
@@ -205,8 +213,8 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
     # ── Tracers RHS ──
     for i, name in enumerate(tracer_names):
         # i + 1 because index 0 in J_avg/lap is vorticity
-        # Multiply ddt by 'rm' to spatially confine biology exclusively to the particle
-        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name] * rm
+        # We removed the * rm! Biology runs everywhere now, but is limited by DOC availability.
+        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
         state['_rhs_tracers'][name][1:-1, 1:-1] = rhs_t
 
     return state['_rhs_buf_w'], state['_rhs_tracers']
