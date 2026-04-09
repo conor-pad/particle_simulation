@@ -27,15 +27,30 @@ def setup_physics(cfg):
     drag_mask_np = np.zeros_like(X)
     particle_mask_np = np.zeros_like(X)
     particle_idx = (X - cfg.cx)**2 + (Y - cfg.cy)**2 <= cfg.radius**2
-    drag_mask_np[particle_idx] = 240.0
+    drag_mask_np[particle_idx] = 1500
     particle_mask_np[particle_idx] = 1.0
 
     max_alpha = np.max(drag_mask_np)
+    # 1. Advective limit (How fast the fluid moves)
     dt_adv  = cfg.target_CFL * min(cfg.dx, cfg.dy) / cfg.U_bg
+    
+    # 2. Drag limit (How fast the particle stops the fluid)
     dt_drag = 0.5 / max_alpha if max_alpha > 0 else float('inf')
+    
+    # 3. Scalar diffusion limit (How fast the chemicals spread)
     dt_diff = 0.25 * min(cfg.dx, cfg.dy)**2 / cfg.K
-    dt = min(dt_adv, dt_drag, dt_diff)
+    
+    # 4. Momentum diffusion limit (How fast the fluid shears/sticks)
+    dt_visc = 0.25 * min(cfg.dx, cfg.dy)**2 / cfg.nu
+
+    # Take the absolute smallest required time step!
+    dt = min(dt_adv, dt_drag, dt_diff, dt_visc)
     print(f"Time step: {dt:.6f}  (was {0.05 * min(cfg.dx, cfg.dy) / cfg.U_bg:.6f} at CFL=0.05)")
+    # store so it can be put onto the plot
+    cfg.dt = dt          
+    cfg.drag_max = 1500
+
+    
 
     drag_mask_np = gaussian_filter(drag_mask_np, sigma=1.0)
     da_dx_np, da_dy_np = np.gradient(drag_mask_np, cfg.dx, cfg.dy)
@@ -71,7 +86,7 @@ def setup_physics(cfg):
         if name == 'doc':
             # Ambient water has 0 DOC. 
             doc_initial = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float32)
-            doc_initial[particle_mask_np > 0] = init_val
+            doc_initial[particle_mask_np > 0] = 30
             state['tracers'][name] = torch.tensor(doc_initial, device=device)
         else:
             # All other tracers (O2, NO3, etc.) fill the domain normally
@@ -104,11 +119,6 @@ def setup_physics(cfg):
     # Pre-allocated DST-I buffers 
     state['_dst_buf_axis0'] = torch.zeros((2 * (Ni + 1), Nj), dtype=torch.float32, device=device)
     state['_dst_buf_axis1'] = torch.zeros((Ni, 2 * (Nj + 1)), dtype=torch.float32, device=device)
-
-    # Particles
-    n_particles = 250
-    state['px_t'] = torch.empty(n_particles, dtype=torch.float32, device=device).uniform_(0.0, 0.2)
-    state['py_t'] = torch.empty(n_particles, dtype=torch.float32, device=device).uniform_(0.1, cfg.Ly - 0.1)
 
     return device, state
 
@@ -214,7 +224,14 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
     for i, name in enumerate(tracer_names):
         # i + 1 because index 0 in J_avg/lap is vorticity
         # We removed the * rm! Biology runs everywhere now, but is limited by DOC availability.
-        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
+        if name == 'doc':
+            # No advection, no diffusion.
+            # It just sits there and gets eaten by the biology (ddt)
+            rhs_t = ddt[name]
+        else:
+            # All other dissolved gases/nutrients move with the fluid
+            rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
+            
         state['_rhs_tracers'][name][1:-1, 1:-1] = rhs_t
 
     return state['_rhs_buf_w'], state['_rhs_tracers']
@@ -237,3 +254,5 @@ if hasattr(torch, 'compile'):
         print("✅ torch.compile enabled for RHS physics (inductor backend)")
     except Exception as e:
         print(f"⚠️  torch.compile skipped: {e}")
+
+        

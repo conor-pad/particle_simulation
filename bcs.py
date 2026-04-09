@@ -53,3 +53,4 @@ def apply_bcs(w_f, tracers_dict):
         tensor[:, -1] = tensor[:, -2]
         
     return w_f, tracers_dict
+

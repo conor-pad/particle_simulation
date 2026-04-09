@@ -6,21 +6,19 @@ from tqdm import tqdm
 from alive_progress import alive_bar
 
 from bcs import apply_bcs
-from physics import get_psi_pert, get_rhs_batched, bilinear_interp_gpu
+from physics import get_psi_pert, get_rhs_batched
 
 def run_simulation(state, cfg, device):
     dt = state['dt']
     w = state['w']
-    tracers = state['tracers']  # This is now a dictionary of 8 PyTorch tensors
+    tracers = state['tracers'] 
     psi_bg = state['psi_bg']
     u_full = state['u_full']
     v_full = state['v_full']
-    px_t = state['px_t']
-    py_t = state['py_t']
     tracer_names = state['tracer_names']
 
     # We only save O2 and N2O to keep memory usage low and because plotting.py expects them
-    w_snapshots, c_snapshots, p_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, nh4_snapshots, doc_snapshots = [], [], [], [], [], [], [], [], []
+    w_snapshots, c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, nh4_snapshots, doc_snapshots = [], [], [], [], [], [], [], []
     u_snapshots, v_snapshots = [], []
     snapshot_times = []
 
@@ -72,22 +70,10 @@ def run_simulation(state, cfg, device):
         t_temp = {name: (1/3) * tracers[name] + (2/3) * (t2[name] + dt * rhs_tracers[name]) for name in tracer_names}
         w, tracers = apply_bcs(w_temp, t_temp)
 
-        # ── Velocity Field Update ────────────────────────────────────────────
         u_full.zero_()
         v_full.zero_()
         u_full[:, 1:-1] = (psi_tot[:, 2:] - psi_tot[:, :-2]) * state['inv_2dy']
         v_full[1:-1, :] = -(psi_tot[2:, :] - psi_tot[:-2, :]) * state['inv_2dx']
-
-        u_interp = bilinear_interp_gpu(u_full, px_t, py_t, cfg)
-        v_interp = bilinear_interp_gpu(v_full, px_t, py_t, cfg)
-        px_t.add_(u_interp, alpha=dt)
-        py_t.add_(v_interp, alpha=dt)
-
-        mask  = px_t >= cfg.Lx
-        n_out = int(mask.sum().item())
-        if n_out:
-            px_t[mask] = 0.0
-            py_t[mask] = torch.empty(n_out, dtype=torch.float32, device=device).uniform_(0.1, cfg.Ly - 0.1)
 
         # ── Snapshots ────────────────────────────────────────────────────────
         if n % snapshot_interval == 0:
@@ -103,7 +89,6 @@ def run_simulation(state, cfg, device):
             w_snapshots.append(w.cpu().numpy().astype(np.float32))
             u_snapshots.append(u_full.cpu().numpy().astype(np.float32))
             v_snapshots.append(v_full.cpu().numpy().astype(np.float32))
-            p_snapshots.append(np.vstack([px_t.cpu().numpy(), py_t.cpu().numpy()]).astype(np.float32))
             snapshot_times.append(current_time)
 
             # Crucial for M2 memory stability
@@ -114,4 +99,4 @@ def run_simulation(state, cfg, device):
     total_elapsed = _time.perf_counter() - _loop_start
     print(f"\nSimulation complete in {total_elapsed:.1f}s. Generating animations...")
 
-    return c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, doc_snapshots, nh4_snapshots, w_snapshots, u_snapshots, v_snapshots, p_snapshots, snapshot_times
+    return c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, doc_snapshots, nh4_snapshots, w_snapshots, u_snapshots, v_snapshots, snapshot_times

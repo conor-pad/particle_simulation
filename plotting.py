@@ -3,26 +3,54 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from matplotlib.patches import Circle
+from tqdm import tqdm
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, doc_snapshots, nh4_snapshots, w_snapshots, u_snapshots, v_snapshots, p_snapshots, snapshot_times, cfg):
+def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_snapshots, doc_snapshots, nh4_snapshots, w_snapshots, u_snapshots, v_snapshots, snapshot_times, cfg):
     x = np.linspace(0, cfg.Lx, cfg.Nx)
     y = np.linspace(0, cfg.Ly, cfg.Ny)
     X, Y = np.meshgrid(x, y, indexing='ij')
 
-    # ── 2D Animation (4 rows, 2 columns) ──────────────────────────────────────────
+    # ── Safe parameter extraction (Fallbacks if not added to cfg) ───────────────
+    dt_val = getattr(cfg, 'dt', 0.0)
+    dt_str = f"{dt_val:.6f}" if dt_val > 0 else "Unknown"
+    drag_coeff = getattr(cfg, 'drag_max', 240.0)
+
+    # ── DYNAMIC BOUNDS HELPER ───────────────────────────────────────────────────
+    def get_bounds(data_list):
+        val_min = np.min(data_list)
+        val_max = np.max(data_list)
+        if val_max - val_min < 1e-5: 
+            val_max = val_min + 0.01
+        return val_min, val_max
+    
+    def add_perfect_colorbar(im, ax, label):
+        divider = make_axes_locatable(ax)
+        cax = divider.append_axes("right", size="5%", pad=0.1)
+        plt.colorbar(im, cax=cax, label=label)
+
+    o2_min, o2_max   = get_bounds(c_snapshots)
+    no3_min, no3_max = get_bounds(no3_snapshots)
+    no2_min, no2_max = get_bounds(no2_snapshots)
+    n2o_min, n2o_max = get_bounds(n2o_snapshots)
+    n2_min, n2_max   = get_bounds(n2_snapshots)
+    doc_min, doc_max = get_bounds(doc_snapshots)
+    nh4_min, nh4_max = get_bounds(nh4_snapshots)
+
+# ── 2D Animation (4 rows, 2 columns) ────────────────────────────────────────
     plt.rcParams['animation.embed_limit'] = 250
     
-    # Create a figure with 4 rows and 2 columns (keeping figsize 10x10 as requested)
-    fig, axes = plt.subplots(4, 2, figsize=(12, 12), sharex=True, sharey=True)
-    
-    # Flatten the 2D array of axes for easy iteration and unpacking
+    fig, axes = plt.subplots(4, 2, figsize=(15, 8.75), sharex=True, sharey=True)
     axes_flat = axes.flatten()
     ax_vel, ax_o2, ax_no3, ax_no2, ax_n2o, ax_n2, ax_doc, ax_nh4 = axes_flat
 
-    # Apply standard domain styling to all 8 subplots
+    # CALCULATE ZOOM
+    zoom_y_min = max(0, cfg.cy - 2.5 * cfg.radius)
+    zoom_y_max = min(cfg.Ly, cfg.cy + 2.5 * cfg.radius)
+    zoom_x_min = 0.0
+    zoom_x_max = cfg.Lx
+
     for ax in axes_flat:
-        ax.set_xlim(0, cfg.Lx)
-        ax.set_ylim(0, cfg.Ly)
         circle = Circle((cfg.cx, cfg.cy), cfg.radius, color='white', fill=False, linewidth=2)
         ax.add_patch(circle)
         ax.axhline(cfg.cy, color='black', linestyle='--', alpha=0.6)
@@ -30,69 +58,79 @@ def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_
 
     skip = 8
 
-    # 1. Velocity Plot
+    # Velocity Plot
     speed = np.sqrt(u_snapshots[0]**2 + v_snapshots[0]**2)
-    im_vel = ax_vel.imshow(speed.T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='jet', vmin=0, vmax=cfg.U_bg * 3)
-    plt.colorbar(im_vel, ax=ax_vel, label='Speed (mm/s)')
+    im_vel = ax_vel.imshow(speed.T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='jet', vmin=0, vmax=cfg.U_bg * 1.5)
+    add_perfect_colorbar(im_vel, ax_vel, 'Speed (mm/s)')
     Q = ax_vel.quiver(X[::skip, ::skip], Y[::skip, ::skip],
                       u_snapshots[0][::skip, ::skip], v_snapshots[0][::skip, ::skip],
-                      color='white', scale=cfg.U_bg * 70, alpha=0.8)
+                      color='white', scale=cfg.U_bg * 40, alpha=0.8) # scale was 70 before.
     ax_vel.set_title("Velocity", fontweight='bold')
 
-    # 2. O2 Plot
-    im_o2 = ax_o2.imshow(c_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=0, vmax=1.0)
-    plt.colorbar(im_o2, ax=ax_o2, label='O2 Concentration')
+    # O2 Plot
+    im_o2 = ax_o2.imshow(c_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=o2_min, vmax=o2_max)
+    add_perfect_colorbar(im_o2, ax_o2, 'O2 Concentration')
     ax_o2.set_title("O2", fontweight='bold')
 
-    # 3. NO3 Plot (Assuming max is ~30 based on inflow)
-    im_no3 = ax_no3.imshow(no3_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=10, vmax=30.0)
-    plt.colorbar(im_no3, ax=ax_no3, label='NO3 Concentration')
+    # NO3 Plot 
+    im_no3 = ax_no3.imshow(no3_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=no3_min, vmax=no3_max)
+    add_perfect_colorbar(im_no3, ax_no3, 'NO3 Concentration')
     ax_no3.set_title("NO3", fontweight='bold')
 
-    # 4. NO2 Plot (Dynamically scale max value based on the final frame)
-    no2_vmax = max(0.01, np.max(no2_snapshots[-1])) 
-    im_no2 = ax_no2.imshow(no2_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=0, vmax=no2_vmax)
-    plt.colorbar(im_no2, ax=ax_no2, label='NO2 Concentration')
+    # 4. NO2 Plot 
+    im_no2 = ax_no2.imshow(no2_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=no2_min, vmax=no2_max)
+    add_perfect_colorbar(im_no2, ax_no2, 'NO2 Concentration')
     ax_no2.set_title("NO2", fontweight='bold')
 
-    # 5. N2O Plot (Dynamically scale max value based on the final frame)
-    n2o_vmax = max(0.01, np.max(n2o_snapshots[-1])) 
-    im_n2o = ax_n2o.imshow(n2o_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=0, vmax=n2o_vmax)
-    plt.colorbar(im_n2o, ax=ax_n2o, label='N2O Concentration')
+    # 5. N2O Plot 
+    im_n2o = ax_n2o.imshow(n2o_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=n2o_min, vmax=n2o_max)
+    add_perfect_colorbar(im_n2o, ax_n2o, 'N2O Concentration')
     ax_n2o.set_title("N2O", fontweight='bold')
 
-    # 6. N2 Plot (Dynamically scale max value based on the final frame)
-    n2_vmax = max(0.01, np.max(n2_snapshots[-1])) 
-    im_n2 = ax_n2.imshow(n2_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=0, vmax=n2_vmax)
-    plt.colorbar(im_n2, ax=ax_n2, label='N2 Concentration')
+    # 6. N2 Plot 
+    im_n2 = ax_n2.imshow(n2_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=n2_min, vmax=n2_max)
+    add_perfect_colorbar(im_n2, ax_n2, 'N2 Concentration')
     ax_n2.set_title("N2", fontweight='bold')
 
-    # 7. DOC Plot (Using frame 0 for max, as DOC starts high and depletes)
-    doc_vmax = max(0.1, np.max(doc_snapshots[0]))
-    im_doc = ax_doc.imshow(doc_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='YlGn', vmin=5, vmax=doc_vmax*0.85)
-    plt.colorbar(im_doc, ax=ax_doc, label='DOC Concentration')
-    ax_doc.set_title("DOC", fontweight='bold')
+    # 7. DOC Plot 
+    im_doc = ax_doc.imshow(doc_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='YlGn', vmin=doc_min, vmax=doc_max)
+    add_perfect_colorbar(im_doc, ax_doc, 'DOC Concentration')
+    ax_doc.set_title("POC", fontweight='bold')
 
-    # 8. NH4 Plot (Dynamically scale max value based on the final frame)
-    nh4_vmax = max(0.01, np.max(nh4_snapshots[-1]))
-    im_nh4 = ax_nh4.imshow(nh4_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='plasma', vmin=0, vmax=nh4_vmax)
-    plt.colorbar(im_nh4, ax=ax_nh4, label='NH4 Concentration')
+    # 8. NH4 Plot 
+    im_nh4 = ax_nh4.imshow(nh4_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=nh4_min, vmax=nh4_max)
+    add_perfect_colorbar(im_nh4, ax_nh4, 'NH4 Concentration')
     ax_nh4.set_title("NH4", fontweight='bold')
 
-    # Add particle scatter plots to all 8 axes
-    # p_plots = [ax.plot(p_snapshots[0][0], p_snapshots[0][1], 'ko', markersize=2, alpha=0.5)[0] for ax in axes_flat]
+# ── Titles and Parameter Printout ───────────────────────────────────────────
+    global_title = fig.suptitle("Time: 0.00", fontsize=18, fontweight='bold', y=0.98)
+    
+    # Safely extract dimensionless numbers (in case variable names slightly differ in config)
+    Re_val = getattr(cfg, 'Re_target', getattr(cfg, 'Re', 0.0))
+    Sc_val = getattr(cfg, 'Sc_target', getattr(cfg, 'Sc_calc', getattr(cfg, 'Sc', 0.0)))
+    Pe_val = getattr(cfg, 'Pe_calc', getattr(cfg, 'Pe_target', getattr(cfg, 'Pe', 0.0)))
 
-    # Global Title
-    global_title = fig.suptitle("Time: 0.00", fontsize=16, fontweight='bold')
-    plt.tight_layout(rect=[0, 0.03, 1, 0.96]) # Prevent overlap with suptitle
+    # Added a new top row for Re, Sc, and Pe!
+    param_str = (f"Re: {Re_val:.2f} | Sc: {Sc_val:.1f} | Pe: {Pe_val:.2f}\n"
+                 f"U: {cfg.U_bg} | Radius: {cfg.radius} | $\\nu$: {cfg.nu:.2f} | $K$: {cfg.K:.5f}\n"
+                 f"$dx$: {cfg.dx:.3f} | $dy$: {cfg.dy:.3f} | $dt$: {dt_str}")
+    
+    # Moved the box up slightly (0.94) to make room for the 3rd line of text
+    fig.text(0.5, 0.94, param_str, ha='center', va='top', fontsize=12, 
+             bbox=dict(boxstyle='round', facecolor='white', alpha=0.8, edgecolor='gray'))
 
+    # ENFORCE ZOOM LAST! (Forces the view box after imshow draws)
+    for ax in axes_flat:
+        ax.set_xlim(zoom_x_min, zoom_x_max)
+        ax.set_ylim(zoom_y_min, zoom_y_max)
+
+    # Force the vertical space to be tiny and leave room at the top for the bigger box
+    plt.subplots_adjust(top=0.84, bottom=0.05, left=0.05, right=0.95, hspace=0.15, wspace=0.1)
     def update(frame_idx):
-        # Update Velocity
         speed = np.sqrt(u_snapshots[frame_idx]**2 + v_snapshots[frame_idx]**2)
         im_vel.set_data(speed.T)
         Q.set_UVC(u_snapshots[frame_idx][::skip, ::skip], v_snapshots[frame_idx][::skip, ::skip])
 
-        # Update Biogeochem
         im_o2.set_data(c_snapshots[frame_idx].T)
         im_no3.set_data(no3_snapshots[frame_idx].T)
         im_no2.set_data(no2_snapshots[frame_idx].T)
@@ -101,105 +139,113 @@ def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_
         im_doc.set_data(doc_snapshots[frame_idx].T)
         im_nh4.set_data(nh4_snapshots[frame_idx].T)
 
-        # Update Particles
-        # for p_plot in p_plots:
-        #     p_plot.set_data(p_snapshots[frame_idx][0], p_snapshots[frame_idx][1])
-
         global_title.set_text(f"Time: {snapshot_times[frame_idx]:.2f}")
-        
-        return [im_vel, Q, im_o2, im_no3, im_no2, im_n2o, im_n2, im_doc, im_nh4] # + p_plots
+        return [im_vel, Q, im_o2, im_no3, im_no2, im_n2o, im_n2, im_doc, im_nh4] 
 
-    anim = animation.FuncAnimation(fig, update, frames=len(c_snapshots), interval=0.3, blit=False)
-    anim.save('low_visc_high_diffusion.mp4', writer='ffmpeg', fps=60)
-    print("Saved main_sim.mp4")
-    plt.show()
+    anim = animation.FuncAnimation(fig, update, frames=len(c_snapshots), interval=15, blit=False)
+
+    # ── Build Dynamic Filename ──────────────────────────────────────────────────
+    base_filename = f"U{cfg.U_bg}_R{cfg.radius}_nu{cfg.nu}_K{cfg.K:.5f}_dt{dt_str}_dx{cfg.dx:.3f}_dy{cfg.dy:.3f}_drag{drag_coeff}"
+    filename_2d = f"2D_Zoomed_{base_filename}.mp4"
+
+    print(f"\nSaving 2D Animation to {filename_2d}...")
+    
+    pbar = tqdm(total=len(c_snapshots), desc="Rendering Video", ascii="⡀⡄⡆⡇▞▚░▒▓", unit="frames", bar_format='{desc}: {percentage:3.0f}%|{bar:50}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]')
+
+    def update_progress(current_frame, total_frames):
+        pbar.update(1)
+
+    anim.save(filename_2d, writer='ffmpeg', fps=60, progress_callback=update_progress)
+              
+    pbar.close()
+    print(f"Saved {filename_2d} successfully!")
+
+    # plt.show()
 
     #############
 
     # ── 1D Cross-Section Animation ────────────────────────────────────────────────
     y_slice = cfg.cy;  idx_y = int(y_slice / cfg.dy)
-    x_slice = cfg.cx;  idx_x = int(x_slice / cfg.dx)
 
-    fig_1d, (ax_h, ax_v) = plt.subplots(1, 2, figsize=(14, 4))
-    line_h,     = ax_h.plot(x, c_snapshots[0][:, idx_y],   'b-',  lw=2, label='O2')
-    line_h_n2o, = ax_h.plot(x, n2o_snapshots[0][:, idx_y], 'm--', lw=2, label='N2O')
-    ax_h.axvline(cfg.cx - cfg.radius, color='k', linestyle='--', alpha=0.5, label='Particle Bound')
-    ax_h.axvline(cfg.cx + cfg.radius, color='k', linestyle='--', alpha=0.5)
-    ax_h.set_title("Horizontal Slice"); ax_h.set_xlabel("X coordinate")
-    ax_h.set_ylabel("Concentration")
-    ax_h.set_ylim(-0.1, 1.1); ax_h.set_xlim(0, cfg.Lx)
-    ax_h.grid(True, linestyle='--', alpha=0.6); ax_h.legend(loc='upper right')
+    fig_1d, axes_1d = plt.subplots(4, 2, figsize=(14, 10), sharex=True)
+    axes_1d_flat = axes_1d.flatten()
 
-    line_v,     = ax_v.plot(y, c_snapshots[0][idx_x, :],   'r-',  lw=2, label='O2')
-    line_v_n2o, = ax_v.plot(y, n2o_snapshots[0][idx_x, :], 'm--', lw=2, label='N2O')
-    ax_v.axvline(cfg.cy - cfg.radius, color='k', linestyle='--', alpha=0.5, label='Particle Bound')
-    ax_v.axvline(cfg.cy + cfg.radius, color='k', linestyle='--', alpha=0.5)
-    ax_v.set_title("Vertical Slice"); ax_v.set_xlabel("Y coordinate")
-    ax_v.set_ylabel("Concentration")
-    ax_v.set_ylim(-0.1, 1.1); ax_v.set_xlim(0, cfg.Ly)
-    ax_v.grid(True, linestyle='--', alpha=0.6); ax_v.legend(loc='upper right')
-    plt.tight_layout(); plt.close()
+    titles = ["Velocity Speed", "O2", "NO3", "NO2", "N2O", "N2", "DOC", "NH4"]
+    colors = ['black', 'blue', 'green', 'orange', 'purple', 'red', 'darkgreen', 'magenta']
+
+    speed_0 = np.sqrt(u_snapshots[0]**2 + v_snapshots[0]**2)
+
+    lines = []
+    line_vel, = axes_1d_flat[0].plot(x, speed_0[:, idx_y], color=colors[0], lw=2)
+    line_o2,  = axes_1d_flat[1].plot(x, c_snapshots[0][:, idx_y], color=colors[1], lw=2)
+    line_no3, = axes_1d_flat[2].plot(x, no3_snapshots[0][:, idx_y], color=colors[2], lw=2)
+    line_no2, = axes_1d_flat[3].plot(x, no2_snapshots[0][:, idx_y], color=colors[3], lw=2)
+    line_n2o, = axes_1d_flat[4].plot(x, n2o_snapshots[0][:, idx_y], color=colors[4], lw=2)
+    line_n2,  = axes_1d_flat[5].plot(x, n2_snapshots[0][:, idx_y], color=colors[5], lw=2)
+    line_doc, = axes_1d_flat[6].plot(x, doc_snapshots[0][:, idx_y], color=colors[6], lw=2)
+    line_nh4, = axes_1d_flat[7].plot(x, nh4_snapshots[0][:, idx_y], color=colors[7], lw=2)
+    lines = [line_vel, line_o2, line_no3, line_no2, line_n2o, line_n2, line_doc, line_nh4]
+
+    y_limits = [
+        (0, cfg.U_bg * 3), 
+        (max(0, o2_min - 0.05), o2_max + 0.05),
+        (max(0, no3_min - 1.0), no3_max + 1.0),
+        (max(0, no2_min - 0.001), no2_max + 0.001),
+        (max(0, n2o_min - 0.001), n2o_max + 0.001),
+        (max(0, n2_min - 0.001), n2_max + 0.001),
+        (max(0, doc_min - 1.0), doc_max + 1.0),
+        (max(0, nh4_min - 0.001), nh4_max + 0.001)
+    ]
+
+    for i, ax in enumerate(axes_1d_flat):
+        ax.axvline(cfg.cx - cfg.radius, color='k', linestyle='--', alpha=0.5, label='Particle Bound')
+        ax.axvline(cfg.cx + cfg.radius, color='k', linestyle='--', alpha=0.5)
+        ax.set_title(titles[i], fontweight='bold')
+        ax.set_xlim(0, cfg.Lx)
+        ax.set_ylim(y_limits[i])
+        ax.set_ylabel("Concentration")
+        ax.grid(True, linestyle='--', alpha=0.6)
+        if i == 0:
+            ax.set_ylabel("Speed (mm/s)")
+            ax.legend(loc='upper right', fontsize=8)
+        if i >= 6:
+            ax.set_xlabel("X coordinate")
+
+    title_1d = fig_1d.suptitle("Horizontal Cross-Section — Time: 0.00", fontsize=16, fontweight='bold', y=0.98)
+    
+    # Also print the parameters on the 1D cross-section plot
+    fig_1d.text(0.5, 0.94, param_str, ha='center', va='top', fontsize=10, 
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8, edgecolor='gray'))
+                
+    plt.tight_layout(rect=[0, 0.03, 1, 0.90])
 
     def update_1d(frame_idx):
-        line_h.set_ydata(c_snapshots[frame_idx][:, idx_y])
-        line_h_n2o.set_ydata(n2o_snapshots[frame_idx][:, idx_y])
-        line_v.set_ydata(c_snapshots[frame_idx][idx_x, :])
-        line_v_n2o.set_ydata(n2o_snapshots[frame_idx][idx_x, :])
-        fig_1d.suptitle(f"Time: {snapshot_times[frame_idx]:.2f}", fontsize=14)
-        return line_h, line_h_n2o, line_v, line_v_n2o
-
-    # anim_1d = animation.FuncAnimation(fig_1d, update_1d, frames=len(c_snapshots), interval=100, blit=False)
-    # anim_1d.save('1D_Cross_Sections.mp4', writer='ffmpeg', fps=50)
-    # print("Saved 1D_Cross_Sections.mp4")
-    
-
-    # ── Time-Series Plot ──────────────────────────────────────────────────────────
-    x_left, x_center, x_right = cfg.cx - (cfg.radius / 2.0), cfg.cx, cfg.cx + (cfg.radius / 2.0)
-    idx_y        = int(cfg.cy / cfg.dy)
-    idx_x_left   = int(x_left   / cfg.dx)
-    idx_x_center = int(x_center / cfg.dx)
-    idx_x_right  = int(x_right  / cfg.dx)
-
-    o2_left    = [snap[idx_x_left,   idx_y] for snap in c_snapshots]
-    o2_center  = [snap[idx_x_center, idx_y] for snap in c_snapshots]
-    o2_right   = [snap[idx_x_right,  idx_y] for snap in c_snapshots]
-    n2o_left   = [snap[idx_x_left,   idx_y] for snap in n2o_snapshots]
-    n2o_center = [snap[idx_x_center, idx_y] for snap in n2o_snapshots]
-    n2o_right  = [snap[idx_x_right,  idx_y] for snap in n2o_snapshots]
-
-    fig_time, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 4.5), sharey=True)
-    fig_time.text(0.04, 0.5, 'O2 Concentration',  va='center', rotation='vertical',
-                  fontsize=12, fontweight='bold', color='blue')
-    fig_time.text(0.96, 0.5, 'N2O Concentration', va='center', rotation='vertical',
-                  fontsize=12, fontweight='bold', color='magenta')
-
-    for ax, o2_dat, n2o_dat, loc_title, color in zip(
-            [ax1, ax2, ax3],
-            [o2_left, o2_center, o2_right],
-            [n2o_left, n2o_center, n2o_right],
-            ["Left", "Center", "Right"],
-            ['green', 'red', 'blue']):
-        ax.plot(snapshot_times, o2_dat, '-', color=color, lw=2.5, label='O2 (Solid)')
-        ax.set_title(f"{loc_title} Point (at x={x_left:.3f})", color=color,
-                     fontweight='bold', fontsize=12)
-        ax.set_xlabel("Time (s)")
-        ax.set_ylim((0.0, 1.1))
-        ax.set_xlim((0, cfg.Total_Time))
-        ax.grid(True, linestyle='--', alpha=0.5)
+        speed = np.sqrt(u_snapshots[frame_idx]**2 + v_snapshots[frame_idx]**2)
+        lines[0].set_ydata(speed[:, idx_y])
+        lines[1].set_ydata(c_snapshots[frame_idx][:, idx_y])
+        lines[2].set_ydata(no3_snapshots[frame_idx][:, idx_y])
+        lines[3].set_ydata(no2_snapshots[frame_idx][:, idx_y])
+        lines[4].set_ydata(n2o_snapshots[frame_idx][:, idx_y])
+        lines[5].set_ydata(n2_snapshots[frame_idx][:, idx_y])
+        lines[6].set_ydata(doc_snapshots[frame_idx][:, idx_y])
+        lines[7].set_ydata(nh4_snapshots[frame_idx][:, idx_y])
         
-        ax_n2o = ax.twinx()
-        ax_n2o.plot(snapshot_times, n2o_dat, '--', color=color, lw=2.5, label='N2O (Dashed)')
-        ax_n2o.set_ylim((0.0, 25.0))
-        
-        if ax == ax3:
-            lines, labels   = ax.get_legend_handles_labels()
-            lines2, labels2 = ax_n2o.get_legend_handles_labels()
-            ax_n2o.legend(lines + lines2, labels + labels2, loc='center right', fontsize=10)
+        title_1d.set_text(f"Horizontal Cross-Section — Time: {snapshot_times[frame_idx]:.2f}")
+        return lines
 
-    plt.suptitle("Coupled O2 and N2O Dynamics inside the Sinking Particle",
-                 fontsize=16, fontweight='bold')
-    plt.tight_layout(rect=[0.05, 0, 0.95, 0.95])
+    anim_1d = animation.FuncAnimation(fig_1d, update_1d, frames=len(c_snapshots), interval=15, blit=False)
+
+    filename_1d = f"1D_{base_filename}.mp4"
+    print(f"\nSaving 1D Animation to {filename_1d}...")
     
-    # Uncomment if you want to save the final graph png
-    # fig_time.savefig('O2_N2O_Final_TimeSeries.png', dpi=300, bbox_inches='tight')
-    # print("Saved O2_N2O_Final_TimeSeries.png")
+    pbar = tqdm(total=len(c_snapshots), desc="Rendering Video", ascii="⡀⡄⡆⡇▞▚░▒▓", unit="frames", bar_format='{desc}: {percentage:3.0f}%|{bar:50}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]')
+
+    def update_progress(current_frame, total_frames):
+        pbar.update(1)
+
+    anim_1d.save(filename_1d, writer='ffmpeg', fps=60, progress_callback=update_progress)
+              
+    pbar.close()
+    print(f"Saved {filename_1d} successfully!")
+
+    plt.show()
