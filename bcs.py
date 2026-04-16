@@ -21,6 +21,9 @@ class InflowBCs:
     no2: float = 0.0
     n2:  float = 0.0
 
+    poc: float = 0.0               # Ambient water has no solid POC
+    poc_core: float = 1000000.0    # Solid core density (mmol C / m^3). Used to calculate 2D Area.
+
 # Instantiate the inflow values so other files can import and use them
 inflow = InflowBCs()
 

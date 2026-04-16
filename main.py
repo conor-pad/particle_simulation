@@ -12,7 +12,6 @@ logging.getLogger("torch").setLevel(logging.ERROR)
 logging.getLogger("torch._dynamo").setLevel(logging.ERROR)
 warnings.filterwarnings("ignore")
 
-import torch
 import config as cfg
 from biopar import BioPar        
 from physics import setup_physics

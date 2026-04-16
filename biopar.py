@@ -80,3 +80,8 @@ class BioPar:
     n2o_yield: str = 'Ji'
     Ji_a: float = 0.2
     Ji_b: float = 0.08
+
+    # ── POC Hydrolysis (Solid -> Dissolved) ──
+    # Typical rates are ~0.1 to 1.0 per day. 
+    # 1e-4 1/s is accelerated slightly so you can observe the particle shrink in your simulation timeframe!
+    kHyd: float = 1e-4        # Hydrolysis rate of POC to DOC (1/s)

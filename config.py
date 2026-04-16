@@ -5,22 +5,24 @@ radius = 2.0
 # Lx is 20x the radius (leaves exactly 15 radii of space downstream for the wake)
 # Ly is 17.5x the radius (leaves ~8.75 radii of space above and below)
 Lx = 20.0 * radius  
-Ly = 17.5 * radius  
+Ly = 10 * radius  
 
-Nx, Ny = int(331 * 1), int(287 * 1)
-# Nx, Ny = 125, 75
-# Nx, Ny = 350, 200
+Nx, Ny = int(331), int(287)
 
 dx = Lx / (Nx - 1)
 dy = Ly / (Ny - 1)
-Total_Time = 5
+Total_Time = 80
 
 # Particle Center
 cx = 5.0 * radius   # Positioned 5 radii from the left wall
 cy = Ly / 2.0       # perfectly centered vertically
 
+# ── DOC ───────────────────────────────────────────────────────────────────────
+doc_flux_rate = 1       # Hydrolysis rate: solid POC to dissolved DOC (mmol/m^3/s)
+doc_initial_core = 0 # 30.0   # Initial DOC concentration inside the particle
+
 # ── Target Dimensionless Numbers ──────────────────────────────────────────────
-Re_target = 0.8   # Reynolds number
+Re_target = 1   # Reynolds number
 Sc_target = 660   # Schmidt number
 
 # Pe = Re * Sc
@@ -29,7 +31,7 @@ Pe_calc = Re_target * Sc_target
 # ── Derived Physics Parameters ────────────────────────────────────────────────
 U_bg = 6.0  
 
-# Calculate required Kinematic Viscosity (nu)
+# Calculate required Kinematic Viscosity
 # Formula: Re = (U * radius) / nu  --->  nu = (U * radius) / Re
 nu = (U_bg * radius) / Re_target
 
@@ -42,7 +44,7 @@ Sh = 1 + 0.619 * Re_target * 0.412 * Sc_target**(1/3)
 
 print(f"\n── Simulation Physics ──")
 print(f"Targets  | Re: {Re_target}  |  Sc: {Sc_target}  |  Pe: {Pe_calc}")
-print(f"Derived  | Sh: {Sh:.2f}     |  nu: {nu:.2f}     |  K:  {K:.4f}")
+print(f"Derived  | Sh: {Sh:.2f}  |  nu: {nu:.2f} |  K:  {K:.4f}")
 print(f"────────────────────────\n")
 
 # ── Time Stepping ─────────────────────────────────────────────────────────────

@@ -64,13 +64,15 @@ def setup_physics(cfg):
     
     # Tracer names for easy looping
     tracer_names = ['o2', 'no3', 'doc', 'po4', 'n2o', 'nh4', 'no2', 'n2']
+    
     state['tracer_names'] = tracer_names
     
     # Push Static Arrays to GPU
-    state['psi_bg']    = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
-    state['drag_mask'] = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
-    state['da_dx']     = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
-    state['da_dy']     = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
+    state['psi_bg']         = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
+    state['drag_mask']      = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
+    state['da_dx']          = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
+    state['da_dy']          = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
+    state['particle_mask']  = torch.tensor(particle_mask_np, dtype=torch.float32, device=device)
 
     # Allocate Vorticity
     state['w']          = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
@@ -84,9 +86,10 @@ def setup_physics(cfg):
         init_val = getattr(inflow, name)
         
         if name == 'doc':
-            # Ambient water has 0 DOC. 
+            # Ambient water has 0 DOC
+            starting_doc = getattr(cfg, 'doc_initial_core', 30.0)
             doc_initial = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float32)
-            doc_initial[particle_mask_np > 0] = 30
+            doc_initial[particle_mask_np > 0] = starting_doc
             state['tracers'][name] = torch.tensor(doc_initial, device=device)
         else:
             # All other tracers (O2, NO3, etc.) fill the domain normally
@@ -222,16 +225,18 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
 
     # ── Tracers RHS ──
     for i, name in enumerate(tracer_names):
-        # i + 1 because index 0 in J_avg/lap is vorticity
-        # We removed the * rm! Biology runs everywhere now, but is limited by DOC availability.
+        
+        # Base physics: Advection + Diffusion + Microbial Consumption (for ALL tracers)
+        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
+        
+        # Add the POC-to-DOC flux!
         if name == 'doc':
-            # No advection, no diffusion.
-            # It just sits there and gets eaten by the biology (ddt)
-            rhs_t = ddt[name]
-        else:
-            # All other dissolved gases/nutrients move with the fluid
-            rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
+            flux_rate = getattr(cfg, 'doc_flux_rate', 0.0) 
             
+            # Multiply by the mask so the flux ONLY happens inside the white circle
+            rhs_t += flux_rate * state['particle_mask'][1:-1, 1:-1]
+            
+        # 3. Save to the GPU buffer
         state['_rhs_tracers'][name][1:-1, 1:-1] = rhs_t
 
     return state['_rhs_buf_w'], state['_rhs_tracers']

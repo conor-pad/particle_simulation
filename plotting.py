@@ -95,7 +95,7 @@ def generate_plots(c_snapshots, n2o_snapshots, no3_snapshots, no2_snapshots, n2_
     # 7. DOC Plot 
     im_doc = ax_doc.imshow(doc_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='YlGn', vmin=doc_min, vmax=doc_max)
     add_perfect_colorbar(im_doc, ax_doc, 'DOC Concentration')
-    ax_doc.set_title("POC", fontweight='bold')
+    ax_doc.set_title("DOC", fontweight='bold')
 
     # 8. NH4 Plot 
     im_nh4 = ax_nh4.imshow(nh4_snapshots[0].T, origin='lower', extent=[0, cfg.Lx, 0, cfg.Ly], cmap='magma', vmin=nh4_min, vmax=nh4_max)
