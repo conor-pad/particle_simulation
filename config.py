@@ -1,25 +1,29 @@
-# ── Particle Parameters (Define this FIRST) ───────────────────────────────────
-radius = 2.0
+import numpy as np
+from bcs import inflow
 
-# ── Domain (Scaled by radius) ─────────────────────────────────────────────────
-# Lx is 20x the radius (leaves exactly 15 radii of space downstream for the wake)
-# Ly is 17.5x the radius (leaves ~8.75 radii of space above and below)
+# ── Initial Particle Mass (Define this FIRST) ─────────────────────────────────
+# A 2.0mm radius particle with a density of 1,000,000 mmol/m^3 holds ~12.56 million mmol C.
+# If you change this mass, the starting radius (and the ocean box) will perfectly scale with it!
+initial_poc_mass = 12566370.0  
+
+# Calculate the initial radius dynamically from mass and density!
+radius = float(np.sqrt((initial_poc_mass / inflow.poc_core) / np.pi))
+# radius = 2.0  # HARDCODED TEST
+
+# ── Domain (Scaled by initial radius) ─────────────────────────────────────────
+# Lx and Ly are set ONCE based on the starting size, and stay static while the particle shrinks inside!
 Lx = 20.0 * radius  
-Ly = 10 * radius  
+Ly = 10.0 * radius
 
 Nx, Ny = int(331), int(287)
 
 dx = Lx / (Nx - 1)
 dy = Ly / (Ny - 1)
-Total_Time = 80
+Total_Time = 10
 
 # Particle Center
 cx = 5.0 * radius   # Positioned 5 radii from the left wall
 cy = Ly / 2.0       # perfectly centered vertically
-
-# ── DOC ───────────────────────────────────────────────────────────────────────
-doc_flux_rate = 1       # Hydrolysis rate: solid POC to dissolved DOC (mmol/m^3/s)
-doc_initial_core = 0 # 30.0   # Initial DOC concentration inside the particle
 
 # ── Target Dimensionless Numbers ──────────────────────────────────────────────
 Re_target = 1   # Reynolds number

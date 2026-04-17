@@ -63,16 +63,16 @@ def setup_physics(cfg):
     state['bgc'] = BioPar()
     
     # Tracer names for easy looping
-    tracer_names = ['o2', 'no3', 'doc', 'po4', 'n2o', 'nh4', 'no2', 'n2']
-    
+    tracer_names = ['o2', 'no3', 'doc', 'po4', 'n2o', 'nh4', 'no2', 'n2', 'poc']
     state['tracer_names'] = tracer_names
     
     # Push Static Arrays to GPU
-    state['psi_bg']         = torch.tensor(psi_bg_np, dtype=torch.float32, device=device)
-    state['drag_mask']      = torch.tensor(drag_mask_np, dtype=torch.float32, device=device)
-    state['da_dx']          = torch.tensor(da_dx_np, dtype=torch.float32, device=device)
-    state['da_dy']          = torch.tensor(da_dy_np, dtype=torch.float32, device=device)
-    state['particle_mask']  = torch.tensor(particle_mask_np, dtype=torch.float32, device=device)
+    # Push Static Arrays to GPU safely
+    state['psi_bg']         = torch.tensor(psi_bg_np.astype(np.float32), device=device)
+    state['drag_mask']      = torch.tensor(drag_mask_np.astype(np.float32), device=device)
+    state['da_dx']          = torch.tensor(da_dx_np.astype(np.float32), device=device)
+    state['da_dy']          = torch.tensor(da_dy_np.astype(np.float32), device=device)
+    state['particle_mask']  = torch.tensor(particle_mask_np.astype(np.float32), device=device)
 
     # Allocate Vorticity
     state['w']          = torch.zeros((cfg.Nx, cfg.Ny), dtype=torch.float32, device=device)
@@ -91,6 +91,10 @@ def setup_physics(cfg):
             doc_initial = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float32)
             doc_initial[particle_mask_np > 0] = starting_doc
             state['tracers'][name] = torch.tensor(doc_initial, device=device)
+        elif name == 'poc':
+            poc_initial = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float32)
+            poc_initial[particle_mask_np > 0] = getattr(inflow, 'poc_core', 1000000.0)
+            state['tracers'][name] = torch.tensor(poc_initial, device=device)
         else:
             # All other tracers (O2, NO3, etc.) fill the domain normally
             state['tracers'][name] = torch.full((cfg.Nx, cfg.Ny), init_val, dtype=torch.float32, device=device)
@@ -124,6 +128,47 @@ def setup_physics(cfg):
     state['_dst_buf_axis1'] = torch.zeros((Ni, 2 * (Nj + 1)), dtype=torch.float32, device=device)
 
     return device, state
+
+
+def update_particle_mask(state, cfg, device):
+    """
+    Recomputes drag_mask, da_dx, da_dy, and particle_mask based on the
+    current remaining POC mass. Call this once per timestep (or every N steps)
+    from the main loop to make the particle physically shrink.
+
+    The new radius is derived from: mass = poc_core * pi * r^2
+    matching the formula used in config.py for the initial radius.
+    """
+    # Integrate POC concentration over the domain to get total mass
+    poc_total = float(state['tracers']['poc'].sum().cpu()) * cfg.dx * cfg.dy
+    poc_total = max(poc_total, 0.0)   # guard against tiny negatives from numerics
+
+    new_radius = float(np.sqrt(max(poc_total / inflow.poc_core, 0.0) / np.pi))
+    cfg.radius = new_radius           # keep cfg in sync so plotting is correct
+
+    # Rebuild numpy masks at the new radius
+    x = np.linspace(0, cfg.Lx, cfg.Nx)
+    y = np.linspace(0, cfg.Ly, cfg.Ny)
+    X, Y = np.meshgrid(x, y, indexing='ij')
+
+    drag_mask_np     = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float64)
+    particle_mask_np = np.zeros((cfg.Nx, cfg.Ny), dtype=np.float64)
+
+    if new_radius > 0.5 * min(cfg.dx, cfg.dy):   # at least half a cell wide
+        inside = (X - cfg.cx)**2 + (Y - cfg.cy)**2 <= new_radius**2
+        drag_mask_np[inside]     = cfg.drag_max
+        particle_mask_np[inside] = 1.0
+        drag_mask_np = gaussian_filter(drag_mask_np, sigma=1.0)
+
+    da_dx_np, da_dy_np = np.gradient(drag_mask_np, cfg.dx, cfg.dy)
+
+    # Push updated masks to GPU in-place (avoids re-allocation on MPS)
+    state['drag_mask'].copy_(    torch.tensor(drag_mask_np,     dtype=torch.float32, device=device))
+    state['da_dx'].copy_(        torch.tensor(da_dx_np,         dtype=torch.float32, device=device))
+    state['da_dy'].copy_(        torch.tensor(da_dy_np,         dtype=torch.float32, device=device))
+    state['particle_mask'].copy_(torch.tensor(particle_mask_np, dtype=torch.float32, device=device))
+
+    return new_radius
 
 
 def dstn1(x_in, state):
@@ -224,19 +269,24 @@ def get_rhs_batched(w_f, tracers_dict, streamfunction, state, cfg):
     ddt, _ = nit_sms_omz(interior_tracers, state['bgc'])
 
     # ── Tracers RHS ──
+    # Calculate how much solid POC melts into DOC this step
+    hydrolysis = state['bgc'].kHyd * tracers_dict['poc'][1:-1, 1:-1]
+
     for i, name in enumerate(tracer_names):
         
-        # Base physics: Advection + Diffusion + Microbial Consumption (for ALL tracers)
-        rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
-        
-        # Add the POC-to-DOC flux!
-        if name == 'doc':
-            flux_rate = getattr(cfg, 'doc_flux_rate', 0.0) 
+        if name == 'poc':
+            # POC is solid. No Advection. No Diffusion. It only melts.
+            rhs_t = -hydrolysis
             
-            # Multiply by the mask so the flux ONLY happens inside the white circle
-            rhs_t += flux_rate * state['particle_mask'][1:-1, 1:-1]
+        else:
+            # Base physics: Advection + Diffusion + Microbial Consumption
+            rhs_t = J_avg[i+1] + cfg.K * lap[i+1] + ddt[name]
             
-        # 3. Save to the GPU buffer
+            if name == 'doc':
+                # DOC gains the carbon that melted off the POC
+                rhs_t = rhs_t + hydrolysis
+                
+        # Save to the GPU buffer
         state['_rhs_tracers'][name][1:-1, 1:-1] = rhs_t
 
     return state['_rhs_buf_w'], state['_rhs_tracers']
@@ -252,12 +302,10 @@ def bilinear_interp_gpu(field, px_t, py_t, cfg):
           + field[ix,     iy + 1] * (1 - fx)  * fy
           + field[ix + 1, iy + 1] * fx         * fy)
 
-# Apply Torch compile if available
-if hasattr(torch, 'compile'):
-    try:
-        get_rhs_batched = torch.compile(get_rhs_batched) 
-        print("✅ torch.compile enabled for RHS physics (inductor backend)")
-    except Exception as e:
-        print(f"⚠️  torch.compile skipped: {e}")
-
-        
+# # Apply Torch compile if available
+# if hasattr(torch, 'compile'):
+#     try:
+#         get_rhs_batched = torch.compile(get_rhs_batched) 
+#         print("✅ torch.compile enabled for RHS physics (inductor backend)")
+#     except Exception as e:
+#         print(f"⚠️  torch.compile skipped: {e}")

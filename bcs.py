@@ -27,12 +27,15 @@ class InflowBCs:
 # Instantiate the inflow values so other files can import and use them
 inflow = InflowBCs()
 
-def apply_bcs(w_f, tracers_dict):
+def apply_bcs(w_f, tracers_dict, particle_mask=None):
     """
     Applies boundary conditions to the vorticity field and all tracers.
     
     w_f: 2D PyTorch tensor for vorticity
     tracers_dict: Dictionary of 2D PyTorch tensors {'o2': tensor, 'no3': tensor, ...}
+    particle_mask: Optional 2D tensor (1.0 inside particle, 0.0 outside).
+                   If provided, POC is clamped to zero outside the particle
+                   to prevent solid material from diffusing into the fluid.
     """
     # ── Vorticity Boundary Conditions ──
     w_f[:, 0]  = 0.0
@@ -42,6 +45,16 @@ def apply_bcs(w_f, tracers_dict):
     
     # ── Tracer Boundary Conditions ──
     for name, tensor in tracers_dict.items():
+
+        if name == 'poc':
+            # POC is a solid — it must not advect or diffuse out of the particle.
+            # Clamp any values that leaked outside the particle back to zero.
+            if particle_mask is not None:
+                tensor.mul_(particle_mask)
+            # Also clamp negatives that can arise from numerical noise
+            tensor.clamp_(min=0.0)
+            continue
+
         # Grab the specific inflow value for this tracer from the dataclass
         inflow_value = getattr(inflow, name)
         
@@ -56,4 +69,3 @@ def apply_bcs(w_f, tracers_dict):
         tensor[:, -1] = tensor[:, -2]
         
     return w_f, tracers_dict
-
